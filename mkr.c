@@ -8,6 +8,62 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
 
+#define IOBUF_SIZE 65536
+
+typedef struct BufReader {
+    FILE *f;
+    size_t pos;
+    size_t len;
+    u8 buf[IOBUF_SIZE];
+} BufReader;
+
+typedef struct BufWriter {
+    FILE *f;
+    size_t len;
+    u8 buf[IOBUF_SIZE];
+} BufWriter;
+
+static void br_init(BufReader *b, FILE *f)
+{
+    b->f = f;
+    b->pos = 0;
+    b->len = 0;
+}
+
+static int br_getc(BufReader *b)
+{
+    if (b->pos >= b->len) {
+        b->len = fread(b->buf, 1, IOBUF_SIZE, b->f);
+        b->pos = 0;
+        if (b->len == 0)
+            return -1;
+    }
+    return (int)b->buf[b->pos++];
+}
+
+static void bw_init(BufWriter *w, FILE *f)
+{
+    w->f = f;
+    w->len = 0;
+}
+
+static void bw_putc(BufWriter *w, u8 c)
+{
+    if (w->len == IOBUF_SIZE) {
+        fwrite(w->buf, 1, IOBUF_SIZE, w->f);
+        w->len = 0;
+    }
+    w->buf[w->len++] = c;
+}
+
+static void bw_flush(BufWriter *w)
+{
+    if (w->len != 0) {
+        fwrite(w->buf, 1, w->len, w->f);
+        w->len = 0;
+    }
+}
+
 static const u16 initial_freq[257] = {
     24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
     24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
@@ -59,10 +115,9 @@ static int model_recalc(Model *m)
         return result;
     } else {
         int v4, v5, v6;
-        int total, v7, v9, i;
-        int f0;
-        int v14, v15;
-        int v16;
+        int total, v14, v15;
+        u16 *cum, *freq;
+        int i, n, sum, sumnew, f;
 
         v4 = m->step;
         v5 = m->max_step;
@@ -74,45 +129,25 @@ static int model_recalc(Model *m)
         }
 
         total = (int)m->cum[m->nsym];
-        v7 = total;
-        v9 = total;
-        i = m->nsym - 1;
-        if (m->nsym != 1) {
-            do {
-                int oldf, nf;
-                oldf = (int)m->freq[i];
-                v9 -= oldf;
-                m->cum[i] = (u16)v9;
-                oldf = oldf | 2;
-                nf = oldf >> 1;
-                v7 -= nf;
-                m->freq[i] = (u16)nf;
-                --i;
-            } while (i != 0);
+        cum = m->cum;
+        freq = m->freq;
+        n = m->nsym;
+        sum = 0;
+        sumnew = 0;
+        for (i = 0; i < n; ++i) {
+            f = (int)freq[i];
+            cum[i] = (u16)sum;
+            sum += f;
+            f = (f | 2) >> 1;
+            freq[i] = (u16)f;
+            sumnew += f;
         }
 
-        f0 = (int)m->freq[0];
-        f0 = (f0 | 2) >> 1;
-        m->freq[0] = (u16)f0;
-        v7 -= f0;
-
-        v14 = v7;
+        v14 = total - sumnew;
         v15 = m->step;
         m->increment = v14 / v15;
         m->remainder = v14 % v15;
         m->countdown = v15 - (v14 % v15);
-
-        if (m->table != NULL) {
-            v16 = m->nsym;
-            while (v16 != 0) {
-                int end, start, k;
-                end = ((int)m->cum[v16] - 1) >> m->shift;
-                --v16;
-                start = ((int)m->cum[v16]) >> m->shift;
-                for (k = start; k <= end; ++k)
-                    m->table[k] = (u16)v16;
-            }
-        }
         return 0;
     }
 }
@@ -149,6 +184,7 @@ static Model *model_create(int flag, int nsym, int bits, const u16 *init)
 {
     Model *m;
 
+    (void)flag;
     m = (Model *)malloc(sizeof(Model));
     if (m == NULL)
         return NULL;
@@ -167,12 +203,7 @@ static Model *model_create(int flag, int nsym, int bits, const u16 *init)
     m->cum[nsym] = (u16)(1u << bits);
     m->cum[0] = 0;
 
-    if (flag != 0) {
-        m->table = NULL;
-    } else {
-        m->table = (u16 *)malloc(0x102);
-        m->table[128] = (u16)(nsym - 1);
-    }
+    m->table = NULL;
 
     model_init_freq(m, init);
     return m;
@@ -200,22 +231,19 @@ static void model_freq(Model *m, int sym, int *cum_out, int *freq_out)
 
 static u16 model_find(Model *m, u32 value)
 {
-    int v3, v5, v6;
+    int lo, hi;
 
-    v3 = ((int)value) >> m->shift;
-    v5 = (int)m->table[v3 + 1] + 1;
-    v6 = (int)m->table[v3];
-    if (v6 + 1 < v5) {
-        do {
-            int mid;
-            mid = (v5 + v6) >> 1;
-            if ((int)value >= (int)m->cum[mid])
-                v6 = mid;
-            else
-                v5 = mid;
-        } while (v6 + 1 < v5);
+    lo = 0;
+    hi = m->nsym;
+    while (lo + 1 < hi) {
+        int mid;
+        mid = (lo + hi) >> 1;
+        if ((int)value >= (int)m->cum[mid])
+            lo = mid;
+        else
+            hi = mid;
     }
-    return (u16)v6;
+    return (u16)lo;
 }
 
 static void model_update(Model *m, int sym)
@@ -238,12 +266,12 @@ typedef struct Encoder {
     int outcount;
 } Encoder;
 
-static void encoder_putbyte(FILE *out, u8 b)
+static void encoder_putbyte(BufWriter *out, u8 b)
 {
-    fputc((int)b, out);
+    bw_putc(out, b);
 }
 
-static void encoder_renorm(Encoder *e, FILE *out)
+static void encoder_renorm(Encoder *e, BufWriter *out)
 {
     while (e->range <= 0x800000u) {
         u32 low;
@@ -271,7 +299,7 @@ static void encoder_renorm(Encoder *e, FILE *out)
     }
 }
 
-static void encoder_put(Encoder *e, FILE *out, int cum, int freq, int bits)
+static void encoder_put(Encoder *e, BufWriter *out, int cum, int freq, int bits)
 {
     u32 range, unit, prod;
 
@@ -286,7 +314,7 @@ static void encoder_put(Encoder *e, FILE *out, int cum, int freq, int bits)
         e->range = (u32)freq * unit;
 }
 
-static int encoder_flush(Encoder *e, FILE *out)
+static int encoder_flush(Encoder *e, BufWriter *out)
 {
     u32 low, v3, v4, v5;
 
@@ -339,16 +367,12 @@ typedef struct Decoder {
     u32 range;
     u32 div;
     u8 last;
-    FILE *in;
+    BufReader *in;
 } Decoder;
 
 static int decoder_readbyte(Decoder *d)
 {
-    int c;
-    c = fgetc(d->in);
-    if (c == EOF)
-        return -1;
-    return c & 0xFF;
+    return br_getc(d->in);
 }
 
 static void decoder_renorm(Decoder *d)
@@ -368,7 +392,7 @@ static void decoder_renorm(Decoder *d)
     }
 }
 
-static int decoder_init(Decoder *d, FILE *in)
+static int decoder_init(Decoder *d, BufReader *in)
 {
     int b1, b2;
 
@@ -444,23 +468,19 @@ static u8 mtf_encode_byte(MtfState *m, u8 b)
     }
     val = m->table[idx];
     if (idx != 0) {
-        int j;
-        for (j = idx; j > 0; --j)
-            m->table[j] = m->table[j - 1];
+        memmove(m->table + 1, m->table, (size_t)idx);
+        m->table[0] = val;
     }
-    m->table[0] = val;
     return (u8)idx;
 }
 
 static u8 mtf_decode_byte(MtfState *m, u8 idx)
 {
     u8 val;
-    int j;
 
     val = m->table[idx];
     if (idx != 0) {
-        for (j = (int)idx; j > 0; --j)
-            m->table[j] = m->table[j - 1];
+        memmove(m->table + 1, m->table, (size_t)idx);
         m->table[0] = val;
     }
     return val;
@@ -473,7 +493,7 @@ static u8 mtf_decode_byte(MtfState *m, u8 idx)
 typedef struct ArithWriter {
     Encoder enc;
     Model *model;
-    FILE *out;
+    BufWriter *out;
 } ArithWriter;
 
 static void writer_put(ArithWriter *w, u8 b)
@@ -708,6 +728,8 @@ static void encode_file(const char *infile, const char *outfile)
 {
     FILE *in;
     FILE *out;
+    BufReader inbuf;
+    BufWriter outbuf;
     Model *model;
     ArithWriter writer;
     RleEncoder rle;
@@ -723,17 +745,20 @@ static void encode_file(const char *infile, const char *outfile)
         return;
     }
 
+    br_init(&inbuf, in);
+    bw_init(&outbuf, out);
+
     model = model_create(1, 257, 12, initial_freq);
     encoder_init(&writer.enc, 0, 0);
     writer.model = model;
-    writer.out = out;
+    writer.out = &outbuf;
 
     rle.sink = &writer;
     rle.last = 0;
     rle.count = 0;
     mtf_init(&mtf);
 
-    while ((ch = fgetc(in)) != EOF) {
+    while ((ch = br_getc(&inbuf)) >= 0) {
         u8 idx;
         idx = mtf_encode_byte(&mtf, (u8)ch);
         rle_encode_byte(&rle, idx);
@@ -745,9 +770,10 @@ static void encode_file(const char *infile, const char *outfile)
     {
         int cum, freq;
         model_freq(model, 256, &cum, &freq);
-        encoder_put(&writer.enc, out, cum, freq, 12);
+        encoder_put(&writer.enc, &outbuf, cum, freq, 12);
     }
-    encoder_flush(&writer.enc, out);
+    encoder_flush(&writer.enc, &outbuf);
+    bw_flush(&outbuf);
 
     model_free(model);
     fclose(in);
@@ -758,6 +784,8 @@ static void decode_file(const char *infile, const char *outfile)
 {
     FILE *in;
     FILE *out;
+    BufReader inbuf;
+    BufWriter outbuf;
     Model *model;
     DecStream ds;
     RleDecoder rle;
@@ -773,8 +801,11 @@ static void decode_file(const char *infile, const char *outfile)
         return;
     }
 
+    br_init(&inbuf, in);
+    bw_init(&outbuf, out);
+
     model = model_create(0, 257, 12, initial_freq);
-    if (decoder_init(&ds.dec, in) < 0) {
+    if (decoder_init(&ds.dec, &inbuf) < 0) {
         model_free(model);
         fclose(in);
         fclose(out);
@@ -790,8 +821,9 @@ static void decode_file(const char *infile, const char *outfile)
 
     while (rle_decode_next(&rle, &idx)) {
         b = mtf_decode_byte(&mtf, idx);
-        fputc((int)b, out);
+        bw_putc(&outbuf, b);
     }
+    bw_flush(&outbuf);
 
     model_free(model);
     fclose(in);
