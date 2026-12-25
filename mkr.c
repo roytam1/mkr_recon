@@ -1,0 +1,843 @@
+/* Reconstruction of mkr.exe in C89. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+
+static const u16 initial_freq[257] = {
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 23, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 24,
+    1
+};
+
+/* ------------------------------------------------------------------ */
+/* Adaptive model                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct Model {
+    int nsym;
+    int countdown;
+    int remainder;
+    int step;
+    int max_step;
+    int increment;
+    int shift;
+    u16 *cum;
+    u16 *freq;
+    u16 *table;
+} Model;
+
+static int model_recalc(Model *m)
+{
+    int result;
+
+    result = m->remainder;
+    if (result != 0) {
+        int v3;
+        v3 = m->increment;
+        m->countdown = result;
+        m->remainder = 0;
+        m->increment = v3 + 1;
+        return result;
+    } else {
+        int v4, v5, v6;
+        int total, v7, v9, i;
+        int f0;
+        int v14, v15;
+        int v16;
+
+        v4 = m->step;
+        v5 = m->max_step;
+        if (v4 < v5) {
+            v6 = 2 * v4;
+            m->step = v6;
+            if (v6 > v5)
+                m->step = v5;
+        }
+
+        total = (int)m->cum[m->nsym];
+        v7 = total;
+        v9 = total;
+        i = m->nsym - 1;
+        if (m->nsym != 1) {
+            do {
+                int oldf, nf;
+                oldf = (int)m->freq[i];
+                v9 -= oldf;
+                m->cum[i] = (u16)v9;
+                oldf = oldf | 2;
+                nf = oldf >> 1;
+                v7 -= nf;
+                m->freq[i] = (u16)nf;
+                --i;
+            } while (i != 0);
+        }
+
+        f0 = (int)m->freq[0];
+        f0 = (f0 | 2) >> 1;
+        m->freq[0] = (u16)f0;
+        v7 -= f0;
+
+        v14 = v7;
+        v15 = m->step;
+        m->increment = v14 / v15;
+        m->remainder = v14 % v15;
+        m->countdown = v15 - (v14 % v15);
+
+        if (m->table != NULL) {
+            v16 = m->nsym;
+            while (v16 != 0) {
+                int end, start, k;
+                end = ((int)m->cum[v16] - 1) >> m->shift;
+                --v16;
+                start = ((int)m->cum[v16]) >> m->shift;
+                for (k = start; k <= end; ++k)
+                    m->table[k] = (u16)v16;
+            }
+        }
+        return 0;
+    }
+}
+
+static void model_init_freq(Model *m, const u16 *init)
+{
+    int i, n, total, q, r;
+
+    n = m->nsym;
+    m->remainder = 0;
+    m->step = (n | 0x20) >> 4;
+
+    if (init != NULL) {
+        for (i = 0; i < n; ++i)
+            m->freq[i] = init[i];
+    } else {
+        total = (int)m->cum[n];
+        q = total / n;
+        r = total % n;
+        i = 0;
+        while (i < r) {
+            m->freq[i] = (u16)(q + 1);
+            ++i;
+        }
+        while (i < n) {
+            m->freq[i] = (u16)q;
+            ++i;
+        }
+    }
+    model_recalc(m);
+}
+
+static Model *model_create(int flag, int nsym, int bits, const u16 *init)
+{
+    Model *m;
+
+    m = (Model *)malloc(sizeof(Model));
+    if (m == NULL)
+        return NULL;
+
+    /* The original copied an uninitialised field here.  Fresh heap memory
+       is zero, so the effective initial limit is zero. */
+    m->max_step = 0;
+    m->nsym = nsym;
+    m->shift = bits - 7;
+    if (m->shift < 0)
+        m->shift = 0;
+
+    m->cum = (u16 *)malloc((size_t)(2 * nsym + 2));
+    m->freq = (u16 *)malloc((size_t)(2 * nsym + 2));
+
+    m->cum[nsym] = (u16)(1u << bits);
+    m->cum[0] = 0;
+
+    if (flag != 0) {
+        m->table = NULL;
+    } else {
+        m->table = (u16 *)malloc(0x102);
+        m->table[128] = (u16)(nsym - 1);
+    }
+
+    model_init_freq(m, init);
+    return m;
+}
+
+static void model_free(Model *m)
+{
+    if (m == NULL)
+        return;
+    free(m->cum);
+    free(m->freq);
+    if (m->table != NULL)
+        free(m->table);
+    free(m);
+}
+
+static void model_freq(Model *m, int sym, int *cum_out, int *freq_out)
+{
+    int c, next;
+    c = (int)m->cum[sym];
+    *cum_out = c;
+    next = (int)m->cum[sym + 1];
+    *freq_out = next - c;
+}
+
+static u16 model_find(Model *m, u32 value)
+{
+    int v3, v5, v6;
+
+    v3 = ((int)value) >> m->shift;
+    v5 = (int)m->table[v3 + 1] + 1;
+    v6 = (int)m->table[v3];
+    if (v6 + 1 < v5) {
+        do {
+            int mid;
+            mid = (v5 + v6) >> 1;
+            if ((int)value >= (int)m->cum[mid])
+                v6 = mid;
+            else
+                v5 = mid;
+        } while (v6 + 1 < v5);
+    }
+    return (u16)v6;
+}
+
+static void model_update(Model *m, int sym)
+{
+    if (m->countdown <= 0)
+        model_recalc(m);
+    --m->countdown;
+    m->freq[sym] = (u16)(m->freq[sym] + (u16)m->increment);
+}
+
+/* ------------------------------------------------------------------ */
+/* Range encoder                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct Encoder {
+    u32 low;
+    u32 range;
+    int pending;
+    u8 cache;
+    int outcount;
+} Encoder;
+
+static void encoder_putbyte(FILE *out, u8 b)
+{
+    fputc((int)b, out);
+}
+
+static void encoder_renorm(Encoder *e, FILE *out)
+{
+    while (e->range <= 0x800000u) {
+        u32 low;
+        low = e->low;
+        if (low < 0x7F800000u) {
+            encoder_putbyte(out, e->cache);
+            while (e->pending != 0) {
+                encoder_putbyte(out, 0xFF);
+                --e->pending;
+            }
+            e->cache = (u8)(low >> 23);
+        } else if ((low & 0x80000000u) != 0) {
+            encoder_putbyte(out, (u8)(e->cache + 1));
+            while (e->pending != 0) {
+                encoder_putbyte(out, 0x00);
+                --e->pending;
+            }
+            e->cache = (u8)(low >> 23);
+        } else {
+            ++e->pending;
+        }
+        e->range <<= 8;
+        e->low = (low & 0x7FFFFFu) << 8;
+        ++e->outcount;
+    }
+}
+
+static void encoder_put(Encoder *e, FILE *out, int cum, int freq, int bits)
+{
+    u32 range, unit, prod;
+
+    encoder_renorm(e, out);
+    range = e->range;
+    unit = range >> bits;
+    prod = (u32)cum * unit;
+    e->low += prod;
+    if (((u32)(cum + freq) >> bits) != 0)
+        e->range = range - prod;
+    else
+        e->range = (u32)freq * unit;
+}
+
+static int encoder_flush(Encoder *e, FILE *out)
+{
+    u32 low, v3, v4, v5;
+
+    encoder_renorm(e, out);
+    low = e->low;
+    v3 = low & 0x7FFFFFu;
+    v4 = ((u32)(e->outcount + 5) >> 1) & 0x7FFFFFu;
+    e->outcount += 5;
+    if (v3 >= v4)
+        v5 = (low >> 23) + 1;
+    else
+        v5 = low >> 23;
+
+    if (v5 <= 0xFFu) {
+        encoder_putbyte(out, e->cache);
+        while (e->pending != 0) {
+            encoder_putbyte(out, 0xFF);
+            --e->pending;
+        }
+    } else {
+        encoder_putbyte(out, (u8)(e->cache + 1));
+        while (e->pending != 0) {
+            encoder_putbyte(out, 0x00);
+            --e->pending;
+        }
+    }
+
+    encoder_putbyte(out, (u8)v5);
+    encoder_putbyte(out, (u8)((u32)e->outcount >> 16));
+    encoder_putbyte(out, (u8)((u32)e->outcount >> 8));
+    encoder_putbyte(out, (u8)((u32)e->outcount & 0xFFu));
+    return e->outcount;
+}
+
+static void encoder_init(Encoder *e, u8 cache, int outcount)
+{
+    e->low = 0;
+    e->range = 0x80000000u;
+    e->cache = cache;
+    e->pending = 0;
+    e->outcount = outcount;
+}
+
+/* ------------------------------------------------------------------ */
+/* Range decoder                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct Decoder {
+    u32 code;
+    u32 range;
+    u32 div;
+    u8 last;
+    FILE *in;
+} Decoder;
+
+static int decoder_readbyte(Decoder *d)
+{
+    int c;
+    c = fgetc(d->in);
+    if (c == EOF)
+        return -1;
+    return c & 0xFF;
+}
+
+static void decoder_renorm(Decoder *d)
+{
+    while (d->range <= 0x800000u) {
+        u32 code, newcode;
+        int b;
+
+        code = d->code;
+        newcode = (((code << 1) | (u32)(d->last & 1u)) << 7);
+        b = decoder_readbyte(d);
+        if (b < 0)
+            b = 0xFF;
+        d->range = d->range << 8;
+        d->last = (u8)b;
+        d->code = newcode | ((u32)b >> 1);
+    }
+}
+
+static int decoder_init(Decoder *d, FILE *in)
+{
+    int b1, b2;
+
+    d->in = in;
+    d->code = 0;
+    d->range = 0;
+    d->div = 0;
+    d->last = 0;
+
+    b1 = decoder_readbyte(d);
+    if (b1 < 0)
+        return -1;
+    if ((b1 & 0xFF) == 0xFF)
+        return -1;
+    b2 = decoder_readbyte(d);
+    if (b2 < 0)
+        b2 = 0xFF;
+    d->last = (u8)b2;
+    d->code = ((u32)(b2 & 0xFF)) >> 1;
+    d->range = 0x80u;
+    return b1;
+}
+
+static u32 decoder_value(Decoder *d, int bits)
+{
+    u32 v3, res;
+
+    decoder_renorm(d);
+    v3 = d->range >> bits;
+    res = d->code / v3;
+    d->div = v3;
+    if ((res >> bits) != 0)
+        return (1u << bits) - 1u;
+    return res;
+}
+
+static void decoder_update(Decoder *d, int cum, int freq, u32 total)
+{
+    u32 prod;
+    prod = (u32)cum * d->div;
+    d->code -= prod;
+    if ((u32)(cum + freq) >= total)
+        d->range = d->range - prod;
+    else
+        d->range = (u32)freq * d->div;
+}
+
+/* ------------------------------------------------------------------ */
+/* MTF transforms                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct MtfState {
+    u8 table[256];
+} MtfState;
+
+static void mtf_init(MtfState *m)
+{
+    int i;
+    for (i = 0; i < 256; ++i)
+        m->table[i] = (u8)i;
+}
+
+static u8 mtf_encode_byte(MtfState *m, u8 b)
+{
+    int idx;
+    u8 val;
+
+    idx = 0;
+    if (m->table[0] != b) {
+        do {
+            ++idx;
+        } while (m->table[idx] != b);
+    }
+    val = m->table[idx];
+    if (idx != 0) {
+        int j;
+        for (j = idx; j > 0; --j)
+            m->table[j] = m->table[j - 1];
+    }
+    m->table[0] = val;
+    return (u8)idx;
+}
+
+static u8 mtf_decode_byte(MtfState *m, u8 idx)
+{
+    u8 val;
+    int j;
+
+    val = m->table[idx];
+    if (idx != 0) {
+        for (j = (int)idx; j > 0; --j)
+            m->table[j] = m->table[j - 1];
+        m->table[0] = val;
+    }
+    return val;
+}
+
+/* ------------------------------------------------------------------ */
+/* Arithmetic writer sink (also the model for arithmetic coding)       */
+/* ------------------------------------------------------------------ */
+
+typedef struct ArithWriter {
+    Encoder enc;
+    Model *model;
+    FILE *out;
+} ArithWriter;
+
+static void writer_put(ArithWriter *w, u8 b)
+{
+    int cum, freq;
+    model_freq(w->model, (int)b, &cum, &freq);
+    encoder_put(&w->enc, w->out, cum, freq, 12);
+    model_update(w->model, (int)b);
+}
+
+/* ------------------------------------------------------------------ */
+/* RLE encoder                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct RleEncoder {
+    ArithWriter *sink;
+    u8 last;
+    int count;
+} RleEncoder;
+
+static void rle_enc_byte_raw(RleEncoder *r, u8 b)
+{
+    writer_put(r->sink, b);
+}
+
+static void rle_enc_literal(RleEncoder *r, u8 b)
+{
+    rle_enc_byte_raw(r, b);
+    if (b == 0xFF)
+        rle_enc_byte_raw(r, 0x00);
+}
+
+static void rle_enc_length(RleEncoder *r, int count)
+{
+    if (count > 0x81) {
+        if (count > 0x4081) {
+            u32 v;
+            v = (u32)count - 16514u;
+            rle_enc_byte_raw(r, (u8)(((v >> 24) & 0x3Fu) | 0xC0u));
+            rle_enc_byte_raw(r, (u8)(v >> 16));
+            rle_enc_byte_raw(r, (u8)(v >> 8));
+        } else {
+            rle_enc_byte_raw(r, (u8)((((u32)count - 130u) >> 8) | 0x80u));
+        }
+        rle_enc_byte_raw(r, (u8)((u8)count + 126u));
+    } else {
+        rle_enc_byte_raw(r, (u8)(count - 2));
+    }
+}
+
+static void rle_encode_byte(RleEncoder *r, u8 b)
+{
+    int v48;
+
+    v48 = r->count;
+    if (v48 <= 2) {
+        if (v48 == 2) {
+            u8 p;
+            p = r->last;
+            if (b == p) {
+                r->count = 3;
+                return;
+            }
+            rle_enc_literal(r, p);
+            rle_enc_literal(r, p);
+            r->last = b;
+            r->count = 1;
+            return;
+        }
+        if (v48 != 0) { /* count == 1 */
+            u8 p;
+            p = r->last;
+            if (b == p) {
+                r->count = 2;
+                return;
+            }
+            rle_enc_literal(r, p);
+            r->last = b;
+            r->count = 1;
+            return;
+        }
+        r->last = b;
+        r->count = 1;
+        return;
+    }
+
+    if (v48 == 1073758337) { /* 0x40004081 */
+        rle_enc_literal(r, r->last);
+        rle_enc_byte_raw(r, 0xFF);
+        rle_enc_byte_raw(r, 0xFF);
+        rle_enc_byte_raw(r, 0xFF);
+        rle_enc_byte_raw(r, 0xFF);
+        rle_enc_byte_raw(r, 0xFF);
+        r->last = b;
+        r->count = 1;
+        return;
+    }
+
+    if (b == r->last) {
+        r->count = v48 + 1;
+        return;
+    }
+
+    rle_enc_literal(r, r->last);
+    rle_enc_byte_raw(r, 0xFF);
+    rle_enc_length(r, v48);
+    r->last = b;
+    r->count = 1;
+}
+
+static void rle_encode_flush(RleEncoder *r)
+{
+    int v3, v4;
+
+    v3 = r->count;
+    if (v3 == 0) {
+        r->count = 0;
+        return;
+    }
+    v4 = v3 - 1;
+    if (v4 != 0) {
+        if (v4 != 1) {
+            rle_enc_literal(r, r->last);
+            rle_enc_byte_raw(r, 0xFF);
+            rle_enc_length(r, v3);
+            r->count = 0;
+            return;
+        }
+        /* count == 2: first literal */
+        rle_enc_literal(r, r->last);
+    }
+    /* count == 1, or second literal of count == 2 */
+    rle_enc_literal(r, r->last);
+    r->count = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Arithmetic decoded stream and RLE decoder                           */
+/* ------------------------------------------------------------------ */
+
+typedef struct DecStream {
+    Decoder dec;
+    Model *model;
+} DecStream;
+
+static int decstream_next(DecStream *s, u8 *out)
+{
+    u32 value;
+    u16 sym;
+    int cum, freq;
+
+    value = decoder_value(&s->dec, 12);
+    sym = model_find(s->model, value);
+    if (sym == 256) {
+        model_freq(s->model, 256, &cum, &freq);
+        decoder_update(&s->dec, cum, freq, 0x1000u);
+        decoder_renorm(&s->dec);
+        return 0;
+    }
+    *out = (u8)sym;
+    model_freq(s->model, (int)sym, &cum, &freq);
+    decoder_update(&s->dec, cum, freq, 0x1000u);
+    model_update(s->model, (int)sym);
+    return 1;
+}
+
+typedef struct RleDecoder {
+    DecStream *src;
+    int escaped;
+    u8 last;
+    u32 repeat;
+} RleDecoder;
+
+static int rle_decode_next(RleDecoder *r, u8 *out)
+{
+    while (1) {
+        u8 c;
+        if (r->repeat != 0) {
+            *out = r->last;
+            --r->repeat;
+            return 1;
+        }
+        if (!decstream_next(r->src, &c))
+            return 0;
+        if (!r->escaped) {
+            if (c == 0xFF) {
+                r->escaped = 1;
+            } else {
+                r->last = c;
+                *out = c;
+                return 1;
+            }
+        } else {
+            if (c == 0) {
+                r->last = 0xFF;
+                r->escaped = 0;
+                *out = 0xFF;
+                return 1;
+            }
+            r->escaped = 0;
+            if (c < 0x80) {
+                r->repeat = (u32)c + 1u;
+            } else if (c < 0xC0) {
+                u8 d2;
+                u32 v;
+                if (!decstream_next(r->src, &d2))
+                    d2 = 0;
+                v = ((u32)(c - 0x80u) << 8) | (u32)d2;
+                r->repeat = v + 129u;
+            } else {
+                u8 b2, b3, b4;
+                u32 v;
+                if (!decstream_next(r->src, &b2))
+                    b2 = 0;
+                if (!decstream_next(r->src, &b3))
+                    b3 = 0;
+                if (!decstream_next(r->src, &b4))
+                    b4 = 0;
+                v = ((u32)(c - 0xC0u) << 24) |
+                    ((u32)b2 << 16) | ((u32)b3 << 8) | (u32)b4;
+                r->repeat = v + 16513u;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* File level encode/decode                                            */
+/* ------------------------------------------------------------------ */
+
+static void encode_file(const char *infile, const char *outfile)
+{
+    FILE *in;
+    FILE *out;
+    Model *model;
+    ArithWriter writer;
+    RleEncoder rle;
+    MtfState mtf;
+    int ch;
+
+    in = fopen(infile, "rb");
+    if (in == NULL)
+        return;
+    out = fopen(outfile, "wb");
+    if (out == NULL) {
+        fclose(in);
+        return;
+    }
+
+    model = model_create(1, 257, 12, initial_freq);
+    encoder_init(&writer.enc, 0, 0);
+    writer.model = model;
+    writer.out = out;
+
+    rle.sink = &writer;
+    rle.last = 0;
+    rle.count = 0;
+    mtf_init(&mtf);
+
+    while ((ch = fgetc(in)) != EOF) {
+        u8 idx;
+        idx = mtf_encode_byte(&mtf, (u8)ch);
+        rle_encode_byte(&rle, idx);
+    }
+
+    rle_encode_flush(&rle);
+
+    /* EOF symbol 256 */
+    {
+        int cum, freq;
+        model_freq(model, 256, &cum, &freq);
+        encoder_put(&writer.enc, out, cum, freq, 12);
+    }
+    encoder_flush(&writer.enc, out);
+
+    model_free(model);
+    fclose(in);
+    fclose(out);
+}
+
+static void decode_file(const char *infile, const char *outfile)
+{
+    FILE *in;
+    FILE *out;
+    Model *model;
+    DecStream ds;
+    RleDecoder rle;
+    MtfState mtf;
+    u8 idx, b;
+
+    in = fopen(infile, "rb");
+    if (in == NULL)
+        return;
+    out = fopen(outfile, "wb");
+    if (out == NULL) {
+        fclose(in);
+        return;
+    }
+
+    model = model_create(0, 257, 12, initial_freq);
+    if (decoder_init(&ds.dec, in) < 0) {
+        model_free(model);
+        fclose(in);
+        fclose(out);
+        return;
+    }
+    ds.model = model;
+
+    rle.src = &ds;
+    rle.escaped = 0;
+    rle.last = 0;
+    rle.repeat = 0;
+    mtf_init(&mtf);
+
+    while (rle_decode_next(&rle, &idx)) {
+        b = mtf_decode_byte(&mtf, idx);
+        fputc((int)b, out);
+    }
+
+    model_free(model);
+    fclose(in);
+    fclose(out);
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char **argv)
+{
+    char filename[300];
+    char *name;
+    size_t len;
+
+    if (argc == 3) {
+        name = argv[2];
+        strcpy(filename, name);
+        len = strlen(filename);
+        switch (argv[1][0]) {
+        case 'a':
+        case 'c':
+            strcat(filename, ".mkr");
+            encode_file(name, filename);
+            break;
+        case 'e':
+        case 'x':
+            if (len > 4 &&
+                filename[len - 4] == '.' &&
+                (filename[len - 3] == 'm' || filename[len - 3] == 'M') &&
+                (filename[len - 2] == 'k' || filename[len - 2] == 'K') &&
+                (filename[len - 1] == 'r' || filename[len - 1] == 'R')) {
+                filename[len - 4] = '\0';
+            } else {
+                strcat(filename, ".decoded");
+            }
+            decode_file(name, filename);
+            break;
+        default:
+            break;
+        }
+    } else {
+        puts("--usage--");
+        puts("encode : c [filename]");
+        puts("decode : x [encoded file name]");
+    }
+    return 0;
+}
