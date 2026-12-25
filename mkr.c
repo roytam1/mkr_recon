@@ -512,6 +512,8 @@ typedef struct RleEncoder {
     ArithWriter *sink;
     u8 last;
     int count;
+    u32 zero_bytes;
+    u32 zero_runs;
 } RleEncoder;
 
 static void rle_enc_byte_raw(RleEncoder *r, u8 b)
@@ -544,89 +546,96 @@ static void rle_enc_length(RleEncoder *r, int count)
     }
 }
 
+/* Both literal bytes and run tokens decode to the same MTF index stream.
+   Repeated literals adapt well in the arithmetic model, while run tokens
+   are better for long runs.  The zero-run average distinguishes the two
+   regimes without changing the stream format. */
+#define RLE_ZERO_AVG_THRESHOLD 170u
+#define RLE_NONZERO_THRESHOLD 8
+#define RLE_MAX_RUN 1073758337
+
+static void rle_encode_token(RleEncoder *r, u8 b, int count)
+{
+    int chunk;
+
+    rle_enc_literal(r, b);
+    chunk = count;
+    if (chunk > RLE_MAX_RUN)
+        chunk = RLE_MAX_RUN;
+    rle_enc_byte_raw(r, 0xFF);
+    rle_enc_length(r, chunk);
+    count -= chunk;
+
+    while (count > 0) {
+        int m;
+        if (count == 1) {
+            rle_enc_literal(r, b);
+            count = 0;
+        } else {
+            m = count;
+            if (m > RLE_MAX_RUN - 1)
+                m = RLE_MAX_RUN - 1;
+            rle_enc_byte_raw(r, 0xFF);
+            rle_enc_length(r, m + 1);
+            count -= m;
+        }
+    }
+}
+
+static void rle_encode_run(RleEncoder *r, u8 b, int count)
+{
+    int use_token;
+    int i;
+
+    if (count <= 0)
+        return;
+
+    use_token = 0;
+    if (b == 0) {
+        r->zero_bytes += (u32)count;
+        ++r->zero_runs;
+        if (count >= 3 &&
+            r->zero_bytes / r->zero_runs >= RLE_ZERO_AVG_THRESHOLD)
+            use_token = 1;
+    } else {
+        if (count >= RLE_NONZERO_THRESHOLD)
+            use_token = 1;
+    }
+
+    if (use_token) {
+        rle_encode_token(r, b, count);
+    } else {
+        for (i = 0; i < count; ++i)
+            rle_enc_literal(r, b);
+    }
+}
+
 static void rle_encode_byte(RleEncoder *r, u8 b)
 {
-    int v48;
-
-    v48 = r->count;
-    if (v48 <= 2) {
-        if (v48 == 2) {
-            u8 p;
-            p = r->last;
-            if (b == p) {
-                r->count = 3;
-                return;
-            }
-            rle_enc_literal(r, p);
-            rle_enc_literal(r, p);
-            r->last = b;
-            r->count = 1;
-            return;
-        }
-        if (v48 != 0) { /* count == 1 */
-            u8 p;
-            p = r->last;
-            if (b == p) {
-                r->count = 2;
-                return;
-            }
-            rle_enc_literal(r, p);
-            r->last = b;
-            r->count = 1;
-            return;
-        }
+    if (r->count == 0) {
         r->last = b;
         r->count = 1;
         return;
     }
-
-    if (v48 == 1073758337) { /* 0x40004081 */
-        rle_enc_literal(r, r->last);
-        rle_enc_byte_raw(r, 0xFF);
-        rle_enc_byte_raw(r, 0xFF);
-        rle_enc_byte_raw(r, 0xFF);
-        rle_enc_byte_raw(r, 0xFF);
-        rle_enc_byte_raw(r, 0xFF);
-        r->last = b;
-        r->count = 1;
-        return;
-    }
-
     if (b == r->last) {
-        r->count = v48 + 1;
+        if (r->count >= RLE_MAX_RUN) {
+            rle_encode_run(r, r->last, r->count);
+            r->last = b;
+            r->count = 1;
+        } else {
+            ++r->count;
+        }
         return;
     }
-
-    rle_enc_literal(r, r->last);
-    rle_enc_byte_raw(r, 0xFF);
-    rle_enc_length(r, v48);
+    rle_encode_run(r, r->last, r->count);
     r->last = b;
     r->count = 1;
 }
 
 static void rle_encode_flush(RleEncoder *r)
 {
-    int v3, v4;
-
-    v3 = r->count;
-    if (v3 == 0) {
-        r->count = 0;
-        return;
-    }
-    v4 = v3 - 1;
-    if (v4 != 0) {
-        if (v4 != 1) {
-            rle_enc_literal(r, r->last);
-            rle_enc_byte_raw(r, 0xFF);
-            rle_enc_length(r, v3);
-            r->count = 0;
-            return;
-        }
-        /* count == 2: first literal */
-        rle_enc_literal(r, r->last);
-    }
-    /* count == 1, or second literal of count == 2 */
-    rle_enc_literal(r, r->last);
+    if (r->count != 0)
+        rle_encode_run(r, r->last, r->count);
     r->count = 0;
 }
 
@@ -756,6 +765,8 @@ static void encode_file(const char *infile, const char *outfile)
     rle.sink = &writer;
     rle.last = 0;
     rle.count = 0;
+    rle.zero_bytes = 0;
+    rle.zero_runs = 0;
     mtf_init(&mtf);
 
     while ((ch = br_getc(&inbuf)) >= 0) {
